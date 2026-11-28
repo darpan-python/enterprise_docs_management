@@ -8,6 +8,8 @@ The question-answer RAG flow uses a typed LangGraph workflow. OpenAI provides em
 
 Pinecone is the selected vector database. Active-version metadata remains authoritative outside Pinecone, and every search is filtered to the currently active source versions. Redis caching is deferred: the first release will expose only a cache protocol, a no-operation implementation, and disabled configuration placeholders. It will not connect to Redis or depend on Redis at runtime.
 
+
+
 The complete product requirements are in [PRD.md](PRD.md).
 
 ## Planned package layout
