@@ -10,6 +10,27 @@ The question-answer RAG flow uses a typed LangGraph workflow. OpenAI provides em
 
 Pinecone is the selected vector database. Active-version metadata remains authoritative outside Pinecone, and every search is filtered to the currently active source versions. Redis caching is deferred: the first release will expose only a cache protocol, a no-operation implementation, and disabled configuration placeholders. It will not connect to Redis or depend on Redis at runtime.
 
+## Source routing
+
+- Attendance, worked-hours, check-in/out, leave-taken, and leave-request questions use SQLite.
+- Policy questions prefer PDF evidence with a `0.90` source-affinity weight.
+- Employee-referral questions prefer DOCX evidence.
+- Questions combining personal leave usage and policy entitlement use parallel SQLite and PDF branches.
+
+PDF and DOCX use format-specific LangChain loaders, then converge on the same normalization, noise removal, entropy detection, selective OpenAI cleanup, validation, chunking, and embedding layer. OCR is invoked only for PDF pages that fail native extraction quality checks.
+
+## Seed the attendance database
+
+From the project root:
+
+```powershell
+python -m enterprise_docs.storage.load_attendance_excel `
+  data/generated/employee_attendance_leave_synthetic.xlsx `
+  data/generated/enterprise_docs.sqlite3
+```
+
+The loader validates the workbook schema and atomically creates and populates `employees`, `attendance`, and `leave_requests` using `src/enterprise_docs/storage/schema.sql`.
+
 
 
 The complete product requirements are in [PRD.md](PRD.md).

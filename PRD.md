@@ -1,6 +1,6 @@
 # Enterprise Docs Management — Product Requirements Document
 
-**Document status:** Draft v1.1
+**Document status:** Draft v1.2
 **Product type:** Python-based enterprise question-answering system  
 **Primary objective:** Answer grounded questions over mixed company data while reflecting source changes quickly and calculating numeric answers correctly.
 
@@ -20,6 +20,7 @@ The initial project uses the following defaults, which can be changed without al
 - LangGraph-compatible workflow orchestration, with routing rules kept testable outside the framework.
 - LangChain document loaders and text splitters are the preferred parsing and chunking layer for PDF and DOCX sources.
 - PDF ingestion uses a generalized page-processing layer with native extraction first, page-selective OCR fallback, deterministic artifact removal, entropy-based quality detection, and a bounded OpenAI cleanup pass only for ambiguous low-quality text.
+- PDF and DOCX converge on one `NormalizedDocument` preprocessing contract before LangChain chunking and OpenAI embedding. Format-specific loaders are limited to extraction; shared normalization, noise removal, entropy checks, LLM cleanup, metadata, chunking, and embedding rules are identical.
 - The OpenAI API is the initial LLM, embedding, semantic-validation, and best-match reranking provider, accessed through provider adapters.
 - The question-answer workflow is implemented as a LangGraph state graph covering routing, retrieval, validation, calculation, answer generation, and citation verification.
 - Pinecone is the initial production vector database, accessed through the LangChain Pinecone integration behind a project-owned vector-store interface.
@@ -157,26 +158,26 @@ Retrieval must filter on active source versions only.
 
 LangChain loaders and splitters are implementation utilities, not authorities for versioning. Stable source identity, atomic version activation, checksums, deletion handling, and stale-chunk removal remain application responsibilities.
 
-### FR-5A: Generalized PDF preprocessing layer
+### FR-5A: Generalized PDF and DOCX preprocessing layer
 
-PDF processing must operate page by page behind a `DocumentProcessor` interface and produce the same internal `NormalizedDocument` contract regardless of PDF generator, layout, or extraction method. Rules must be based on layout, repetition, sequence, and quality signals rather than company names or hard-coded sample text.
+PDF and DOCX processing must operate behind a `DocumentProcessor` interface and produce the same internal `NormalizedDocument` contract regardless of file format, generator, layout, or extraction method. Rules must be based on layout, repetition, sequence, and quality signals rather than company names or hard-coded sample text. PDF uses physical pages; DOCX uses logical sections, headings, paragraphs, tables, headers, and footers as its structural units.
 
 The processing stages are:
 
-1. **Page inventory:** record physical page index, dimensions, rotation, text-block geometry, image coverage, and parser diagnostics.
-2. **Native text extraction:** use the configured LangChain PDF loader and retain raw page text plus block coordinates when available.
+1. **Structural inventory:** record PDF page geometry or DOCX heading/paragraph/table paths, header/footer regions, images, and parser diagnostics.
+2. **Native text extraction:** use the configured LangChain PDF or DOCX loader and retain raw text plus structural metadata when available.
 3. **Extraction-quality gate:** score native output using text length, printable-character ratio, replacement-glyph ratio, alphabetic/token ratios, block coverage, and entropy signals.
-4. **Selective OCR:** OCR only pages or regions that contain no usable native text or fail configurable quality thresholds. Do not OCR the entire document when native extraction is sufficient.
+4. **Selective OCR:** for PDFs, OCR only pages or regions that contain no usable native text or fail configurable quality thresholds. DOCX text is not OCR'd; embedded-image OCR is deferred unless explicitly enabled later.
 5. **Candidate merge:** when both native and OCR text exist, select or merge by region using extraction quality and OCR confidence; do not concatenate duplicate copies.
 6. **Deterministic normalization:** normalize Unicode, ligatures, whitespace, line breaks, soft hyphens, and safe end-of-line word dehyphenation while preserving meaningful punctuation, tables, numbers, and list structure.
 7. **Repeated-artifact detection:** identify recurring headers, footers, confidentiality banners, document IDs, watermark text, and boilerplate through normalized/fuzzy line frequency plus page-region consistency.
 8. **Entropy and corruption detection:** identify suspicious spans or pages for repair, OCR retry, or quarantine.
 9. **Bounded LLM cleanup:** send only ambiguous flagged spans with local context to OpenAI using structured output; never send every successfully extracted page by default.
-10. **Printed page-label removal:** remove validated page-number artifacts from searchable text while retaining physical page index and detected printed label in metadata.
+10. **Page-label and section-artifact removal:** remove validated printed PDF page labels and repeated DOCX header/footer numbering from searchable text while retaining physical page or logical section metadata for citations.
 11. **Post-cleaning validation:** confirm that required text remains, numeric values were not altered, removed spans are auditable, and the cleaned page meets quality thresholds.
 12. **Semantic chunking:** pass only validated clean text to the configured LangChain text splitter.
 
-Every stage must be independently testable, configurable, and observable. The raw extraction, OCR output, cleaned text, and processing report must be distinguishable artifacts; only cleaned validated text is embedded.
+Every stage must be independently testable, configurable, and observable. Raw extraction, any OCR output, cleaned text, and processing reports must be distinguishable artifacts; only cleaned validated text is chunked and embedded. The chunker and embedding layer must not contain separate PDF-only or DOCX-only cleanup logic.
 
 ### FR-5B: OCR fallback
 
@@ -243,6 +244,20 @@ Relational questions must use read-only parameterized SQL or a constrained query
 - Row limits and execution timeouts are mandatory.
 - Destructive and data-definition statements are prohibited.
 
+### FR-7A: Attendance and leave SQLite schema
+
+Attendance and leave facts must be loaded from `employee_attendance_leave_synthetic.xlsx` into SQLite and treated as structured records, not embedded document chunks. The workbook is the seed input; SQLite is the runtime source for questions about attendance and leave taken.
+
+The database contains:
+
+- `employees`: one row per employee, keyed by `employee_id`.
+- `attendance`: one row per employee and work date, keyed by `attendance_id`, with a unique `(employee_id, work_date)` constraint.
+- `leave_requests`: one row per leave request, keyed by `leave_request_id`.
+
+`attendance.employee_id` and `leave_requests.employee_id` reference `employees.employee_id`; `attendance.leave_request_id` optionally references `leave_requests.leave_request_id`. Date, status, leave type, hour, uniqueness, and foreign-key constraints must reject invalid loads. Indexes must support employee/date, status/date, employee/leave-date, and leave-type/status queries.
+
+The loader must validate exact worksheet headers, convert Excel dates to ISO `YYYY-MM-DD`, convert booleans to SQLite integers, load all three tables in one transaction, and run `PRAGMA foreign_key_check` before commit. Reloading replaces the seed rows atomically in dependency order.
+
 ### FR-8: Question router
 
 Every question must be assigned one primary route:
@@ -258,6 +273,24 @@ Every question must be assigned one primary route:
 The router must return a typed result containing the selected route, confidence, candidate sources, whether numeric execution is required, and a short reason. Low-confidence routing must use `CLARIFY` or a safe multi-retrieval strategy.
 
 The initial semantic router may use an OpenAI model with structured output. Its result must conform to a Pydantic schema, use a bounded timeout, and fall back to deterministic keyword/type rules when the model is unavailable. Exact or high-confidence deterministic routes must bypass the model to reduce latency.
+
+### FR-8A: Topic-to-source routing policy
+
+The router must apply the following source policy before semantic retrieval:
+
+| Question intent | Required route | Preferred source | Rule |
+|---|---|---|---|
+| Attendance facts | `SQL_QUERY` | SQLite `attendance` joined with `employees` | Questions about presence, absence, check-in/out, worked hours, late arrival, or attendance rate must not use vector RAG. |
+| Leave taken or leave request status | `SQL_QUERY` | SQLite `leave_requests` and `attendance` | Questions about leave used, dates taken, request history, approval status, or remaining balance derived from records use SQL. |
+| Leave or HR policy | `DOCUMENT_RAG` | PDF chunks with source-affinity weight `0.90` | Questions about eligibility, entitlement rules, limits, definitions, or procedures prefer active PDF policy sources. |
+| Other policy | `DOCUMENT_RAG` | PDF chunks with source-affinity weight `0.90` | PDF is strongly preferred, but the system may use a better-supported active DOCX result when PDF evidence is missing or below threshold. |
+| Employee referral | `DOCUMENT_RAG` | DOCX chunks | Referral bonus, eligibility, submission, payment, or candidate-referral questions filter to or strongly prefer active DOCX sources. |
+| Policy plus personal usage | `HYBRID` | PDF policy plus SQLite facts | Example: “How much leave have I taken and how much am I entitled to?” executes SQL and PDF retrieval in parallel. |
+| Ambiguous “leave” question | `CLARIFY` or safe hybrid | SQLite and PDF candidates | If the question does not distinguish leave policy from leave taken, ask one focused question or use hybrid retrieval when the answer can be safely separated. |
+
+The PDF value `0.90` is a retrieval source-affinity weight, not a claim that the answer is 90% correct and not permission to ignore stronger evidence. Final selection still requires minimum relevance, active-version filtering, grounding, and citation validation. Referral spelling variants including `referral` and common misspellings such as `refferal` must map to the same intent.
+
+Deterministic high-precision phrases must run before the OpenAI router to reduce latency. The OpenAI router handles ambiguous or compound questions and returns `intent`, `route`, `source_types`, `source_affinity`, `sql_entities`, and `reason` as structured output.
 
 ### FR-9: Numeric pipeline
 
@@ -362,8 +395,8 @@ The question-answer path must be implemented as a typed LangGraph workflow with 
 
 1. Normalize and validate the question.
 2. Select a deterministic route when possible; otherwise invoke the structured OpenAI router.
-3. Resolve active source versions and candidate datasets.
-4. Run document retrieval, pandas calculation, or validated SQL; run independent hybrid branches concurrently.
+3. Apply topic-to-source policy and resolve active source versions or SQLite tables.
+4. Run PDF/DOCX retrieval, pandas calculation, or validated SQLite SQL; run independent hybrid branches concurrently.
 5. Perform bounded best-match reranking only when required.
 6. Compose a grounded answer from execution evidence.
 7. Validate semantic grounding with OpenAI structured output and run deterministic citation, version, numeric, and safety checks.
@@ -433,10 +466,12 @@ Redis-backed caching is a planned optimization rather than a phase-one latency d
 ```mermaid
 flowchart LR
     F[Watched folder] --> W[File watcher and debounce]
-    D[SQL table] --> P[Watermark poller]
+    X[Attendance Excel workbook] --> XL[Validated workbook loader]
+    XL --> DB[(SQLite employees, attendance, leave_requests)]
+    D[Other SQL table] --> P[Watermark poller]
     W --> C{Source classifier}
     C --> N[LangChain native PDF/DOCX loaders]
-    N --> QG{Page quality gate}
+    N --> QG{Shared document quality gate}
     QG -->|low quality or scanned| OCR[Selective OCR]
     QG -->|clean native text| NR[Deterministic normalization and noise detection]
     OCR --> NR
@@ -444,7 +479,7 @@ flowchart LR
     EN -->|ambiguous spans| LC[Bounded OpenAI cleanup]
     EN -->|clean| PN[Validated page-label removal]
     LC --> PN
-    PN --> PV[Post-cleaning validation]
+    PN --> PV[Shared post-cleaning validation]
     PV --> CH[LangChain recursive text splitter]
     C --> T[XLSX/CSV typed loader]
     CH --> V[Pinecone versioned vector index]
@@ -453,7 +488,7 @@ flowchart LR
     V --> M[Active-version metadata]
     S --> M
 
-    Q[Question API] --> R{Typed router}
+    Q[Question API] --> R{Topic and source-policy router}
     R -->|DOCUMENT_RAG| DR[Document retrieval]
     R -->|TABULAR_MATH| PM[Validated pandas plan]
     R -->|SQL_QUERY| SQ[Validated read-only SQL]
@@ -465,20 +500,28 @@ flowchart LR
     M --> DR
     M --> PM
     M --> SQ
+    DB --> SQ
     A --> O[Answer, citations, trace]
 ```
 
-Pinecone contains searchable vectors, while the relational metadata store remains authoritative for active source versions and ingestion state. Redis appears only as a future cache boundary and is not part of the executable phase-one flow.
+Pinecone contains searchable PDF/DOCX vectors, while the relational metadata store remains authoritative for active source versions and ingestion state. Attendance and leave facts reside in SQLite and are not embedded. Redis appears only as a future cache boundary and is not part of the executable phase-one flow.
 
 ### 9.1 LangGraph RAG execution flow
 
 ```mermaid
 flowchart TD
     Q[Question] --> V[Normalize and validate]
-    V --> R{Route}
-    R -->|Fast deterministic route| S[Resolve active sources]
+    V --> R{Topic and source route}
+    R -->|Attendance or leave taken| SQLS[Select allow-listed SQLite tables]
+    R -->|Policy, PDF affinity 0.90| S[Resolve active PDF sources]
+    R -->|Referral| DS[Resolve active DOCX sources]
+    R -->|Fast deterministic route| S
     R -->|Ambiguous| OR[OpenAI structured router]
     OR --> S
+    OR --> SQLS
+    OR --> DS
+    SQLS --> D
+    DS --> D
     S --> D{Execution branch}
     D -->|Document| VR[Vector and lexical retrieval]
     D -->|Tabular| PA[Validated pandas execution]
@@ -541,6 +584,14 @@ flowchart TD
 - `created_at`
 - `outcome`
 
+### Attendance SQLite tables
+
+The executable DDL is maintained in `src/enterprise_docs/storage/schema.sql` and defines:
+
+- `employees(employee_id PK, employee_name, department, location, email UNIQUE, join_date, manager_name, is_active, annual_leave_entitlement_days)`
+- `leave_requests(leave_request_id PK, employee_id FK, leave_type, start_date, end_date, leave_days, leave_hours, approval_status, requested_on, reason)`
+- `attendance(attendance_id PK, employee_id FK, work_date, day_name, attendance_status, check_in_time, check_out_time, scheduled_hours, worked_hours, leave_hours, leave_type, leave_request_id FK, approval_status, notes)`
+
 ## 11. Testing and acceptance criteria
 
 ### AC-1: Change-then-ask
@@ -592,6 +643,15 @@ Pass conditions:
 - Entropy flags achieve the documented precision/recall target established during fixture calibration, with no deletion based only on entropy.
 - Reprocessing identical content produces identical cleaned-text checksums for deterministic-only pages.
 
+### AC-7: Topic-to-source routing and SQLite integrity
+
+- Attendance, check-in/out, worked-hours, leave-taken, and request-status questions must execute against SQLite and must not call Pinecone.
+- Policy questions must apply PDF source affinity `0.90`, active-version and relevance filters, and grounded citation validation.
+- Referral questions must prefer/filter active DOCX sources.
+- A question combining leave usage with policy entitlement must execute the SQLite and PDF branches in parallel and cite both result types.
+- The synthetic workbook load must produce 2 employees, 40 attendance rows, and 6 leave requests with zero foreign-key violations.
+- The labelled router set must include “leave taken,” “leave policy,” ambiguous “leave,” referral spelling variants, and hybrid questions.
+
 ## 12. Test fixture outline
 
 The generated company, **Northstar Systems**, contains:
@@ -616,12 +676,12 @@ Data generation must be seeded and deterministic so expected results can be repr
 
 ### Phase 2 — Ingestion and freshness
 
-- Generalized LangChain PDF/DOCX loader adapters, selective OCR engine, deterministic normalizer, repeated-noise/page-label detector, entropy quality gate, bounded OpenAI cleanup, configurable LangChain text splitter, Pinecone indexing adapter, spreadsheet loader, SQL watermark poller, watched-folder events, and metadata-controlled version activation.
+- Generalized LangChain PDF/DOCX loader adapters sharing one normalization contract, selective PDF OCR engine, deterministic normalizer, repeated-noise/page-label detector, entropy quality gate, bounded OpenAI cleanup, configurable LangChain text splitter, Pinecone indexing adapter, validated attendance-workbook-to-SQLite loader, SQL watermark poller, watched-folder events, and metadata-controlled version activation.
 - Clean/scan/mixed PDF fixtures plus noise-removal, protected-number, OCR fallback, entropy, change, deletion, idempotency, and latency tests.
 
 ### Phase 3 — Query workflows
 
-- Typed LangGraph question-answer workflow, OpenAI structured router, OpenAI embeddings and bounded reranking, document retrieval, deterministic pandas pipeline, constrained SQL pipeline, hybrid synthesis, semantic grounding validation, and citations.
+- Typed LangGraph question-answer workflow, deterministic topic/source policy, OpenAI structured fallback router, OpenAI embeddings and bounded reranking, PDF/DOCX-filtered retrieval, attendance/leave SQLite queries, deterministic pandas pipeline, hybrid synthesis, semantic grounding validation, and citations.
 
 ### Phase 4 — Evaluation and hardening
 
@@ -633,6 +693,8 @@ The project is complete when:
 
 - All supported source types are generated and ingested.
 - Native, scanned, and mixed PDFs pass through the generalized preprocessing layer; only validated clean text is chunked and embedded.
+- PDF and DOCX sources share the same normalized cleanup, validation, chunking, and embedding layer after format-specific extraction.
+- Attendance and leave workbook records are loaded into constrained SQLite tables and matching questions route exclusively to SQL unless policy evidence is also requested.
 - The API returns grounded, cited answers.
 - Source edits and deletions are reflected within the update target.
 - Old source versions cannot leak into post-update retrieval.
