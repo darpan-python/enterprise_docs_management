@@ -1,6 +1,6 @@
 # Enterprise Docs Management — Product Requirements Document
 
-**Document status:** Draft v1.0  
+**Document status:** Draft v1.1
 **Product type:** Python-based enterprise question-answering system  
 **Primary objective:** Answer grounded questions over mixed company data while reflecting source changes quickly and calculating numeric answers correctly.
 
@@ -19,13 +19,14 @@ The initial project uses the following defaults, which can be changed without al
 - A lightweight Streamlit interface may be added after the API is stable.
 - LangGraph-compatible workflow orchestration, with routing rules kept testable outside the framework.
 - LangChain document loaders and text splitters are the preferred parsing and chunking layer for PDF and DOCX sources.
+- PDF ingestion uses a generalized page-processing layer with native extraction first, page-selective OCR fallback, deterministic artifact removal, entropy-based quality detection, and a bounded OpenAI cleanup pass only for ambiguous low-quality text.
 - The OpenAI API is the initial LLM, embedding, semantic-validation, and best-match reranking provider, accessed through provider adapters.
 - The question-answer workflow is implemented as a LangGraph state graph covering routing, retrieval, validation, calculation, answer generation, and citation verification.
 - Pinecone is the initial production vector database, accessed through the LangChain Pinecone integration behind a project-owned vector-store interface.
 - Redis is reserved for a future cache-aside implementation. The first release provides only a disabled cache interface and configuration placeholder; it must not require a running Redis service.
 - SQLite for application metadata and the synthetic SQL business table. The storage layer must permit a later PostgreSQL adapter.
 - pandas for deterministic spreadsheet and numeric operations.
-- A local persistent vector store behind a repository interface; the exact provider is configurable.
+- Pinecone is accessed behind a repository interface so storage can be substituted without changing ingestion or query workflows.
 - Source-grounded answers with citations are mandatory.
 - The target update latency is at most five seconds from a completed local file save to an answer based exclusively on the new version, under the reference workload.
 - The synthetic company is a small software-and-services business containing HR, finance, sales, operations, and policy data.
@@ -40,12 +41,13 @@ The initial project uses the following defaults, which can be changed without al
 6. Cite the source file, table, sheet, page or section, and source version used.
 7. Provide measurable correctness, routing accuracy, and update latency.
 8. Run entirely on synthetic company data suitable for demonstrations and automated tests.
+9. Produce clean, page-traceable text from both text-based and scanned PDFs without indexing recurring headers, footers, printed page labels, or extraction garbage.
 
 ## 4. Non-goals
 
 - Real SharePoint, Google Drive, OneDrive, or enterprise SSO integration.
 - Real or sensitive company information.
-- Scanned-document ingestion, image extraction, or OCR.
+- General image understanding, handwritten-document recognition, and extraction of meaning from photographs or diagrams beyond OCR text recovery.
 - General-purpose autonomous database modification.
 - Training or fine-tuning a language model.
 - Treating an LLM as the authoritative calculator for numeric answers.
@@ -82,7 +84,7 @@ The initial project uses the following defaults, which can be changed without al
 
 The system must ingest:
 
-- Text-based PDF documents, preserving page numbers.
+- Text-based, mixed, and scanned PDF documents. Printed page-number text is removed from searchable content while the physical PDF page index and detected printed label are preserved as citation metadata.
 - DOCX documents, preserving headings, paragraphs, and table context.
 - XLSX workbooks and CSV files, preserving workbook, sheet, column, and row identity.
 - A SQL table accessed through a repository interface.
@@ -126,12 +128,13 @@ If parsing or indexing fails, the last successfully indexed version remains acti
 
 Narrative PDF and DOCX content must be parsed and chunked through LangChain components wherever a suitable maintained component exists:
 
-- PDF parsing should use a LangChain PDF loader such as `PyPDFLoader` for text-based PDFs while retaining page metadata.
+- PDF parsing should use a LangChain PDF loader such as `PyPDFLoader` or `PyMuPDFLoader` for native text while retaining page and layout metadata through the project adapter.
 - DOCX parsing should use a LangChain-compatible loader, with `Docx2txtLoader` as the initial implementation and a project adapter responsible for heading and table metadata that the loader does not preserve directly.
 - Chunking should use `RecursiveCharacterTextSplitter` by default, configured with explicit chunk size and overlap values in typed application settings.
 - Loader output must pass through a normalization adapter so the rest of the application depends on the project's internal document model rather than directly on LangChain's `Document` type.
 - Parser and splitter names, versions, and configuration must be recorded on each indexed source version for reproducibility.
 - A loader failure must quarantine only the affected source and retain its last successfully activated version.
+- Chunking must occur only after PDF quality assessment, OCR fallback, noise removal, entropy checks, and validated cleanup are complete.
 
 The normalized chunks must contain:
 
@@ -145,10 +148,81 @@ The normalized chunks must contain:
 - indexed timestamp
 - parser identifier and version
 - splitter identifier, chunk size, and overlap
+- extraction method per page (`native`, `ocr`, or `hybrid`)
+- physical page index and optional printed page label
+- text-quality, OCR-confidence, and entropy metrics
+- cleanup actions, removed-span hashes, and processing warnings
 
 Retrieval must filter on active source versions only.
 
 LangChain loaders and splitters are implementation utilities, not authorities for versioning. Stable source identity, atomic version activation, checksums, deletion handling, and stale-chunk removal remain application responsibilities.
+
+### FR-5A: Generalized PDF preprocessing layer
+
+PDF processing must operate page by page behind a `DocumentProcessor` interface and produce the same internal `NormalizedDocument` contract regardless of PDF generator, layout, or extraction method. Rules must be based on layout, repetition, sequence, and quality signals rather than company names or hard-coded sample text.
+
+The processing stages are:
+
+1. **Page inventory:** record physical page index, dimensions, rotation, text-block geometry, image coverage, and parser diagnostics.
+2. **Native text extraction:** use the configured LangChain PDF loader and retain raw page text plus block coordinates when available.
+3. **Extraction-quality gate:** score native output using text length, printable-character ratio, replacement-glyph ratio, alphabetic/token ratios, block coverage, and entropy signals.
+4. **Selective OCR:** OCR only pages or regions that contain no usable native text or fail configurable quality thresholds. Do not OCR the entire document when native extraction is sufficient.
+5. **Candidate merge:** when both native and OCR text exist, select or merge by region using extraction quality and OCR confidence; do not concatenate duplicate copies.
+6. **Deterministic normalization:** normalize Unicode, ligatures, whitespace, line breaks, soft hyphens, and safe end-of-line word dehyphenation while preserving meaningful punctuation, tables, numbers, and list structure.
+7. **Repeated-artifact detection:** identify recurring headers, footers, confidentiality banners, document IDs, watermark text, and boilerplate through normalized/fuzzy line frequency plus page-region consistency.
+8. **Entropy and corruption detection:** identify suspicious spans or pages for repair, OCR retry, or quarantine.
+9. **Bounded LLM cleanup:** send only ambiguous flagged spans with local context to OpenAI using structured output; never send every successfully extracted page by default.
+10. **Printed page-label removal:** remove validated page-number artifacts from searchable text while retaining physical page index and detected printed label in metadata.
+11. **Post-cleaning validation:** confirm that required text remains, numeric values were not altered, removed spans are auditable, and the cleaned page meets quality thresholds.
+12. **Semantic chunking:** pass only validated clean text to the configured LangChain text splitter.
+
+Every stage must be independently testable, configurable, and observable. The raw extraction, OCR output, cleaned text, and processing report must be distinguishable artifacts; only cleaned validated text is embedded.
+
+### FR-5B: OCR fallback
+
+OCR must be exposed through an `OcrEngine` protocol. The initial local adapter may use Tesseract through `pytesseract`, with the language set, rendering DPI, page timeout, and minimum confidence in typed settings.
+
+- Render only the pages or cropped regions selected by the quality gate.
+- Preserve OCR word or block confidence when the engine provides it.
+- Correct rotation before OCR and support configurable deskew where available.
+- Prefer native text for high-confidence regions and OCR for missing or corrupt regions.
+- Bound OCR concurrency to protect CPU and memory.
+- A timeout or low-confidence OCR result must be retried at most once with an alternate rendering profile, then quarantined or marked `NEEDS_REVIEW`.
+- OCR is text recovery, not permission for the LLM to infer illegible content.
+
+### FR-5C: Noise and page-number removal
+
+The noise remover must assign every removed span a reason, confidence, page location, and checksum. It must support:
+
+- Repeated top/bottom margin lines across pages, including fuzzy variants.
+- Headers and footers that occur on alternating pages.
+- Page-label patterns such as `Page 1 of 5`, `1 / 5`, `Sheet 2 / 3`, Roman numerals, and isolated sequential integers when they occur in a page margin.
+- Repeated confidentiality labels, synthetic-dataset banners, document IDs, and watermark text when they do not carry question-answering meaning.
+- Control characters, replacement glyphs, zero-width characters, duplicate lines, and empty layout fragments.
+- Standalone extraction artifacts such as orphan bullets only when structural evidence shows they carry no content.
+
+Page-number removal must require at least two signals, such as a page-label pattern plus margin position, or a sequential series plus repeated placement. A number occurring in body text must never be removed solely because it resembles a page number. Physical page indices remain available for citations even after the printed label is removed.
+
+### FR-5D: Entropy and text-quality detection
+
+The system must calculate explainable page and window-level quality features, including Shannon character entropy, token diversity, repeated-character ratio, printable-character ratio, replacement-glyph ratio, average token length, and OCR confidence where applicable.
+
+- Abnormally low entropy may indicate blank, repetitive, or watermark-only content.
+- Abnormally high entropy combined with poor printable/alphabetic ratios may indicate encoding corruption or extraction garbage.
+- Thresholds must be configuration-driven and calibrated against labelled clean/corrupt fixture pages.
+- Entropy alone must never delete text. It only triggers an OCR retry, selective LLM cleanup, `NEEDS_REVIEW`, or quarantine decision.
+- Processing reports must record feature values, triggered rules, chosen recovery action, and final disposition.
+
+### FR-5E: LLM-assisted cleanup and validation
+
+OpenAI may repair ordering, join fragmented sentences, classify ambiguous boilerplate, or normalize corrupted spans only after deterministic extraction and cleanup have reduced the input.
+
+- Use structured output containing `cleaned_text`, `removed_spans`, `repairs`, `confidence`, and `warnings`.
+- Instruct the model to preserve facts, names, dates, monetary values, percentages, policy limits, negations, headings, and list/table meaning.
+- Reject the LLM result if deterministic comparison detects changed numeric tokens, unsupported inserted content, missing high-confidence source spans, or invalid schema output.
+- Retain the pre-LLM text and audit diff; never overwrite the only recoverable representation.
+- Use a small/fast configured model, bounded tokens, timeout, and no more than one retry.
+- Skip the LLM node entirely for pages that pass deterministic quality and cleanup checks.
 
 ### FR-6: Tabular pipeline
 
@@ -315,6 +389,7 @@ Graph state must use typed fields rather than free-form message history for crit
 - Numeric pipeline execution: p95 below three seconds for reference tables up to 100,000 rows.
 - After Redis caching is implemented, warm-cache simple document questions should target p95 below four seconds; this is not a first-release acceptance criterion.
 - Deterministic SQL and tabular questions that do not require synthesis should return directly from validated results whenever a template can answer them safely.
+- Native-text PDF updates remain subject to the five-second reference target. OCR/LLM-assisted updates must report stage progress and target p95 below 30 seconds for reference documents of up to 10 pages; the old active version remains queryable until atomic activation completes.
 
 Latency must be controlled through:
 
@@ -327,6 +402,7 @@ Latency must be controlled through:
 - A future source-version-aware Redis cache for routing, retrieval results, and safe answer results; embedding reuse by content checksum remains part of initial ingestion.
 - Compact prompts containing only the evidence required for the current question.
 - One model call serving both answer-grounding and citation-semantic validation when reliability testing shows this is safe; otherwise use a small validation model in parallel with deterministic checks.
+- Page-selective OCR and LLM cleanup, with deterministic gates that bypass both for clean native text.
 
 Redis-backed caching is a planned optimization rather than a phase-one latency dependency. Until implemented, only Pinecone/OpenAI connection reuse, deterministic fast paths, bounded retrieval, concurrent graph branches, and in-process immutable configuration reuse may be counted as active latency optimizations.
 
@@ -343,6 +419,7 @@ Redis-backed caching is a planned optimization rather than a phase-one latency d
 - Path traversal and unsupported file types are rejected.
 - SQL access is read-only and allow-listed.
 - Uploaded or ingested content is treated as untrusted data, not instructions.
+- PDF text and OCR output passed to the cleanup model is delimited as untrusted content; embedded prompt-injection instructions must not change system behavior or tool access.
 - Secrets are supplied through environment variables and never committed.
 
 ### Maintainability
@@ -358,8 +435,17 @@ flowchart LR
     F[Watched folder] --> W[File watcher and debounce]
     D[SQL table] --> P[Watermark poller]
     W --> C{Source classifier}
-    C --> N[LangChain PDF/DOCX loaders]
-    N --> CH[LangChain recursive text splitter]
+    C --> N[LangChain native PDF/DOCX loaders]
+    N --> QG{Page quality gate}
+    QG -->|low quality or scanned| OCR[Selective OCR]
+    QG -->|clean native text| NR[Deterministic normalization and noise detection]
+    OCR --> NR
+    NR --> EN[Entropy and corruption detection]
+    EN -->|ambiguous spans| LC[Bounded OpenAI cleanup]
+    EN -->|clean| PN[Validated page-label removal]
+    LC --> PN
+    PN --> PV[Post-cleaning validation]
+    PV --> CH[LangChain recursive text splitter]
     C --> T[XLSX/CSV typed loader]
     CH --> V[Pinecone versioned vector index]
     T --> S[Structured dataset registry]
@@ -492,6 +578,20 @@ Pass condition: p95 is no more than five seconds across at least 20 reference up
 - Repeated watcher events for identical content do not create duplicate active records.
 - Cached answers never survive a relevant source-version change.
 
+### AC-6: PDF preprocessing quality
+
+Maintain a labelled PDF corpus containing native-text, scanned, mixed-mode, rotated, repeated-header/footer, multiple page-label formats, replacement-glyph, low-entropy, high-entropy corruption, tables, and body-text numbers.
+
+Pass conditions:
+
+- All known recurring headers, footers, and printed page labels are absent from embedded text while physical page citations remain correct.
+- Zero labelled body numbers or policy values are removed by page-number cleanup.
+- Clean native pages bypass OCR and LLM processing.
+- Scanned/failed-native pages use OCR and meet the configured text-quality threshold or end in `NEEDS_REVIEW`; they are never silently indexed as garbage.
+- LLM cleanup introduces no unsupported facts and changes no protected numeric tokens across the labelled corpus.
+- Entropy flags achieve the documented precision/recall target established during fixture calibration, with no deletion based only on entropy.
+- Reprocessing identical content produces identical cleaned-text checksums for deterministic-only pages.
+
 ## 12. Test fixture outline
 
 The generated company, **Northstar Systems**, contains:
@@ -502,6 +602,8 @@ The generated company, **Northstar Systems**, contains:
 - `company_metrics.xlsx` — `Revenue`, `Expenses`, and `Headcount` sheets.
 - `regional_targets.csv` — quarterly regional targets.
 - `customers` SQL table — account owner, region, tier, contract value, status, and `updated_at`.
+
+The checked-in PDF evaluation corpus also includes multi-page synthetic policy documents with recurring banners, document IDs, replacement-glyph artifacts, standalone list markers, and printed labels using `Page`, `Sheet`, and slash-separated formats. These files are preprocessing fixtures and must not cause company-specific cleaning rules.
 
 Data generation must be seeded and deterministic so expected results can be reproduced.
 
@@ -514,8 +616,8 @@ Data generation must be seeded and deterministic so expected results can be repr
 
 ### Phase 2 — Ingestion and freshness
 
-- LangChain PDF/DOCX loader adapters, configurable LangChain text splitter, Pinecone indexing adapter, spreadsheet loader, SQL watermark poller, watched-folder events, and metadata-controlled version activation.
-- Change, deletion, idempotency, and latency tests.
+- Generalized LangChain PDF/DOCX loader adapters, selective OCR engine, deterministic normalizer, repeated-noise/page-label detector, entropy quality gate, bounded OpenAI cleanup, configurable LangChain text splitter, Pinecone indexing adapter, spreadsheet loader, SQL watermark poller, watched-folder events, and metadata-controlled version activation.
+- Clean/scan/mixed PDF fixtures plus noise-removal, protected-number, OCR fallback, entropy, change, deletion, idempotency, and latency tests.
 
 ### Phase 3 — Query workflows
 
@@ -530,6 +632,7 @@ Data generation must be seeded and deterministic so expected results can be repr
 The project is complete when:
 
 - All supported source types are generated and ingested.
+- Native, scanned, and mixed PDFs pass through the generalized preprocessing layer; only validated clean text is chunked and embedded.
 - The API returns grounded, cited answers.
 - Source edits and deletions are reflected within the update target.
 - Old source versions cannot leak into post-update retrieval.
